@@ -247,7 +247,8 @@ StepBuild build_step_graph(ggml_context *                   ctx,
                            const QwenAsrHParams &           hp,
                            transcribe::causal_lm::KvCache & kv_cache,
                            int                              max_n_kv,
-                           bool                             use_flash) {
+                           bool                             use_flash,
+                           bool                             return_logits) {
     StepBuild sb{};
     sb.max_n_kv = max_n_kv;
 
@@ -318,6 +319,11 @@ StepBuild build_step_graph(ggml_context *                   ctx,
     // Monotone-invariant: no softmax/log needed.
     ggml_tensor * amax = ggml_argmax(ctx, logits);
     ggml_set_name(amax, "step.argmax");
+
+    sb.logits = logits;
+    if (return_logits) {
+        ggml_set_output(sb.logits);
+    }
 
     sb.out = amax;
     ggml_set_output(sb.out);

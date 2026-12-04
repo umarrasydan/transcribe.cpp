@@ -244,6 +244,52 @@ impl Session {
         Ok(results)
     }
 
+    /// Score candidate transcript strings against `pcm` (16 kHz mono float32)
+    /// via teacher-forced log-probabilities (natural log, excluding EOS).
+    ///
+    /// `options.language` must be set to a supported language code. Returns
+    /// one summed token log-probability per candidate in order. Returns
+    /// [`Error::NotImplemented`] for model families without candidate scoring.
+    pub fn score_candidates(
+        &mut self,
+        pcm: &[f32],
+        options: &RunOptions,
+        candidates: &[&str],
+    ) -> Result<Vec<f32>> {
+        if candidates.is_empty() {
+            return Err(Error::InvalidArgument(
+                "score_candidates: candidates must be non-empty".into(),
+            ));
+        }
+        let (params, _lang, _target, _family, _prompting) = build_run_params(options)?;
+        let n_samples = clamp_len(pcm.len())?;
+        let n_candidates = clamp_len(candidates.len())?;
+        let c_candidates: Vec<CString> = candidates
+            .iter()
+            .map(|c| CString::new(*c))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let ptrs: Vec<*const std::os::raw::c_char> =
+            c_candidates.iter().map(|c| c.as_ptr()).collect();
+        let mut out = vec![0.0f32; candidates.len()];
+
+        let status = self.model.with_compute(
+            Some("a stream is active on this model; finish or drop it before score_candidates()"),
+            |_| unsafe {
+                sys::transcribe_score_candidates(
+                    self.ptr,
+                    pcm.as_ptr(),
+                    n_samples,
+                    &params,
+                    ptrs.as_ptr(),
+                    n_candidates,
+                    out.as_mut_ptr(),
+                )
+            },
+        )?;
+        check(status, "score_candidates")?;
+        Ok(out)
+    }
+
     /// The effective per-session limits.
     pub fn limits(&self) -> Result<SessionLimits> {
         let mut out: sys::transcribe_session_limits = unsafe { std::mem::zeroed() };

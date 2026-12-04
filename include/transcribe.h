@@ -1797,6 +1797,47 @@ TRANSCRIBE_API transcribe_status transcribe_run_batch(struct transcribe_session 
                                                       const struct transcribe_run_params * params);
 
 /* ----------------------------------------------------------------------- */
+/* Candidate scoring (offline)                                             */
+/* ----------------------------------------------------------------------- */
+
+/*
+ * Teacher-forced log-probability scoring over candidate transcript strings.
+ *
+ * Encodes `pcm` once, prefills the prompt once (system context + audio +
+ * forced language prefix), and writes the exact sum of natural token
+ * log-probabilities (excluding EOS) for each candidate string:
+ *
+ *   out_log_probs[i] = sum_{t=0}^{L_i - 1} log P(tok_{i,t} | prompt, tok_{i,<t})
+ *
+ * Common token prefixes shared across all candidates are evaluated once and
+ * reused through the decoder KV cache; only diverging suffixes are stepped
+ * per candidate. An empty candidate string (`""`) produces `0.0f` (the empty
+ * sum of zero token log-probabilities). Does not modify the session's stored
+ * transcript result, `transcribe_was_aborted`, or `transcribe_was_truncated`.
+ *
+ *   session:        a session in a non-ACTIVE-stream state.
+ *   pcm:            mono float32 PCM in [-1, 1] at 16 kHz (all finite).
+ *   n_samples:      strictly positive sample count.
+ *   params:         run params supplying language (REQUIRED: non-null,
+ *                   non-empty, supported by the model) and optional
+ *                   vocabulary / prompt. NULL is rejected because language
+ *                   is required.
+ *   candidates:     array of `n_candidates` non-null UTF-8 candidate strings.
+ *   n_candidates:   strictly positive candidate count.
+ *   out_log_probs:  caller-allocated array of `n_candidates` floats.
+ *
+ * Returns TRANSCRIBE_ERR_NOT_IMPLEMENTED for model families that do not
+ * implement candidate scoring (implemented for qwen3_asr).
+ */
+TRANSCRIBE_API transcribe_status transcribe_score_candidates(struct transcribe_session *          session,
+                                                             const float *                        pcm,
+                                                             int                                  n_samples,
+                                                             const struct transcribe_run_params * params,
+                                                             const char * const *                 candidates,
+                                                             int                                  n_candidates,
+                                                             float *                              out_log_probs);
+
+/* ----------------------------------------------------------------------- */
 /* Cancellation                                                            */
 /* ----------------------------------------------------------------------- */
 

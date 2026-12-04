@@ -633,7 +633,11 @@ transcribe_status run(transcribe_session *          session,
 
     // Pre-run abort check (Qwen3-ASR is single-shot, so this is the only
     // observation point).
-    if (cc->poll_abort()) {
+    // Poll abort callback without mutating session->was_aborted (scoring does not modify stored run results).
+    auto is_aborted = [&]() -> bool {
+        return cc->abort_cb != nullptr && cc->abort_cb(cc->abort_userdata);
+    };
+    if (is_aborted()) {
         return TRANSCRIBE_ERR_ABORTED;
     }
 
@@ -1863,6 +1867,369 @@ transcribe_status run_batch(transcribe_session *          session,
     return TRANSCRIBE_OK;
 }
 
+// ===========================================================================
+// Teacher-forced candidate scoring (transcribe_score_candidates)
+// ===========================================================================
+
+double token_log_prob(const std::vector<float> & logits, int32_t tok) {
+    double max_v = static_cast<double>(logits[0]);
+    for (size_t i = 1; i < logits.size(); ++i) {
+        const double v = static_cast<double>(logits[i]);
+        if (v > max_v) {
+            max_v = v;
+        }
+    }
+    double sum_exp = 0.0;
+    for (float x : logits) {
+        sum_exp += std::exp(static_cast<double>(x) - max_v);
+    }
+    return static_cast<double>(logits[static_cast<size_t>(tok)]) - max_v - std::log(sum_exp);
+}
+
+transcribe_status score_candidates(transcribe_session *          session,
+                                   const float *                 pcm,
+                                   int                           n_samples,
+                                   const transcribe_run_params * params,
+                                   const char * const *          candidates,
+                                   int                           n_candidates,
+                                   float *                       out_log_probs) {
+    if (session == nullptr || pcm == nullptr || n_samples <= 0 || params == nullptr || candidates == nullptr ||
+        n_candidates <= 0 || out_log_probs == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+
+    auto * cc = static_cast<QwenAsrSession *>(session);
+    auto * cm = static_cast<QwenAsrModel *>(cc->model);
+    if (cm == nullptr || cm->plan.scheduler_list.empty() || !cm->mel.has_value()) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (!cm->tok.has_encoder()) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr score_candidates: tokenizer missing encoder");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    // Poll abort callback without mutating session->was_aborted (scoring does not modify stored run results).
+    auto is_aborted = [&]() -> bool {
+        return cc->abort_cb != nullptr && cc->abort_cb(cc->abort_userdata);
+    };
+    if (is_aborted()) {
+        return TRANSCRIBE_ERR_ABORTED;
+    }
+
+    // Language is required so the prompt ends at `language {Name}<asr_text>`.
+    std::vector<int32_t> lang_prefix_ids;
+    if (const transcribe_status st = encode_language_prefix(cm->tok, params->language, lang_prefix_ids);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    // Tokenize every candidate up front.
+    const int                         vocab = cm->hparams.dec_vocab_size;
+    std::vector<std::vector<int32_t>> cand_ids(static_cast<size_t>(n_candidates));
+    int                               max_cand_tokens = 0;
+    for (int i = 0; i < n_candidates; ++i) {
+        if (candidates[i] == nullptr) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        const std::string text(candidates[i]);
+        if (!text.empty()) {
+            if (const transcribe_status st = cm->tok.encode(text, cand_ids[static_cast<size_t>(i)]);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            for (int32_t tok : cand_ids[static_cast<size_t>(i)]) {
+                if (tok < 0 || tok >= vocab) {
+                    log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr score_candidates: token %d out of vocab (%d)", tok,
+                            vocab);
+                    return TRANSCRIBE_ERR_GGUF;
+                }
+            }
+            max_cand_tokens = std::max(max_cand_tokens, static_cast<int>(cand_ids[static_cast<size_t>(i)].size()));
+        }
+    }
+
+    if (max_cand_tokens == 0) {
+        for (int i = 0; i < n_candidates; ++i) {
+            out_log_probs[i] = 0.0f;
+        }
+        return TRANSCRIBE_OK;
+    }
+
+    // Mel front-end.
+    int mel_n_mels   = 0;
+    int mel_n_frames = 0;
+    if (const transcribe_status mst =
+            cm->mel->compute(pcm, static_cast<size_t>(n_samples), cc->mel_buf, mel_n_mels, mel_n_frames, cc->n_threads);
+        mst != TRANSCRIBE_OK) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr score_candidates: MelFrontend::compute failed (%s)",
+                transcribe_status_string(mst));
+        return mst;
+    }
+
+    const EncoderTiming timing = compute_encoder_timing(mel_n_frames, cm->hparams);
+    if (timing.n_chunks <= 0) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+
+    const int ceiling = qwen3_context_ceiling(cc->n_ctx, cm->hparams);
+    const int T_min   = prompt_tokens_without_system(timing.T_enc, &lang_prefix_ids);
+    if (T_min + max_cand_tokens > ceiling) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                "qwen3_asr score_candidates: input too long (%d prompt min + %d candidate tokens > %d ceiling)", T_min,
+                max_cand_tokens, ceiling);
+        return TRANSCRIBE_ERR_INPUT_TOO_LONG;
+    }
+
+    if (const transcribe_status st = reset_compute_ctx(cc, 16); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (cc->sched == nullptr) {
+        cc->sched = ggml_backend_sched_new(cm->plan.scheduler_list.data(), nullptr,
+                                           static_cast<int>(cm->plan.scheduler_list.size()), 16384, false, true);
+        if (cc->sched == nullptr) {
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+    }
+
+    // Conv subsampler + encoder (once for all candidates).
+    std::vector<float> subsample_host;
+    {
+        std::vector<float> mel_batched;
+        pack_mel_chunks(cc->mel_buf.data(), mel_n_mels, mel_n_frames, timing, mel_batched);
+        if (const transcribe_status st = run_subsample(cc, cm, mel_batched.data(), timing.n_chunks, subsample_host);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+
+    EncoderBuild eb = build_encoder_graph(cc->compute_ctx, cm->weights, cm->hparams, timing, cc->encoder_use_flash);
+    if (eb.graph == nullptr || eb.out == nullptr) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    ggml_backend_sched_reset(cc->sched);
+    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, eb.graph, "qwen3_asr")) {
+        return TRANSCRIBE_ERR_OOM;
+    }
+    ggml_backend_tensor_set(eb.subsample_in, subsample_host.data(), 0, subsample_host.size() * sizeof(float));
+    {
+        std::vector<float> pe = build_sinusoid_pe(cm->hparams.enc_d_model, timing.per_chunk_aftercnn);
+        ggml_backend_tensor_set(eb.pos_emb_in, pe.data(), 0, pe.size() * sizeof(float));
+    }
+    apply_sched_threads(cc);
+    if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, eb.graph); gs != GGML_STATUS_SUCCESS) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr score_candidates: encoder compute failed (%d)",
+                static_cast<int>(gs));
+        return TRANSCRIBE_ERR_BACKEND;
+    }
+
+    const int d_enc = static_cast<int>(eb.out->ne[0]);
+    const int T_enc = static_cast<int>(eb.out->ne[1]);
+    cc->enc_host.resize(static_cast<size_t>(d_enc) * static_cast<size_t>(T_enc));
+    ggml_backend_tensor_get(eb.out, cc->enc_host.data(), 0, cc->enc_host.size() * sizeof(float));
+
+    // Prompt construction.
+    std::vector<int32_t> prompt_ids;
+    std::vector<int64_t> audio_positions;
+    std::vector<int32_t> system_ids;
+    if (const transcribe_status st = encode_system_context(
+            cm->tok, params, ceiling - max_cand_tokens - prompt_tokens_without_system(T_enc, &lang_prefix_ids),
+            system_ids);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    build_prompt_tokens(cm->hparams, cm->chat_tokens, T_enc, system_ids, &lang_prefix_ids, prompt_ids, audio_positions);
+    const int T_prompt   = static_cast<int>(prompt_ids.size());
+    const int prefix_len = audio_positions.empty() ? 0 : static_cast<int>(audio_positions.front());
+    const int suffix_len = T_prompt - prefix_len - T_enc;
+    (void) audio_positions;
+
+    if (T_prompt + max_cand_tokens > ceiling) {
+        return TRANSCRIBE_ERR_INPUT_TOO_LONG;
+    }
+
+    // Size KV cache to hold prompt + longest candidate (rounded to power of two, floor 1024).
+    int want_n_ctx = 1024;
+    while (want_n_ctx < T_prompt + max_cand_tokens) {
+        want_n_ctx *= 2;
+    }
+    if (want_n_ctx > ceiling) {
+        want_n_ctx = ceiling;
+    }
+    if (cc->kv_cache.ctx != nullptr && cc->kv_cache.n_ctx < want_n_ctx) {
+        cc->kv_cache.free();
+    }
+    if (cc->kv_cache.ctx == nullptr) {
+        const ggml_type kv_type = (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary, want_n_ctx, cm->hparams.dec_n_kv_heads,
+                                            cm->hparams.dec_head_dim, cm->hparams.dec_n_layers, kv_type)) {
+            return TRANSCRIBE_ERR_OOM;
+        }
+    } else {
+        if (cc->kv_cache.buffer != nullptr) {
+            ggml_backend_buffer_clear(cc->kv_cache.buffer, 0);
+        }
+        cc->kv_cache.n    = 0;
+        cc->kv_cache.head = 0;
+    }
+
+    // Prefill prompt once (slice_last = true -> logits for the first candidate token).
+    PrefillBuild pb = build_prefill_graph(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache, T_prompt, T_enc,
+                                          prefix_len, suffix_len, cc->decoder_use_flash, /*slice_last=*/true);
+    if (pb.graph == nullptr || pb.out == nullptr) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    ggml_backend_sched_reset(cc->sched);
+    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, pb.graph, "qwen3_asr")) {
+        return TRANSCRIBE_ERR_OOM;
+    }
+    ggml_backend_tensor_set(pb.input_ids_in, prompt_ids.data(), 0, prompt_ids.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(pb.enc_out_in, cc->enc_host.data(), 0, cc->enc_host.size() * sizeof(float));
+    {
+        std::vector<int32_t> positions(static_cast<size_t>(T_prompt));
+        for (int i = 0; i < T_prompt; ++i) {
+            positions[static_cast<size_t>(i)] = i;
+        }
+        ggml_backend_tensor_set(pb.positions_in, positions.data(), 0, positions.size() * sizeof(int32_t));
+    }
+    {
+        const ggml_fp16_t        mask_zero    = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t        mask_neg_inf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> mask(static_cast<size_t>(T_prompt) * static_cast<size_t>(T_prompt), mask_neg_inf);
+        for (int r = 0; r < T_prompt; ++r) {
+            for (int c = 0; c <= r; ++c) {
+                mask[static_cast<size_t>(r) * static_cast<size_t>(T_prompt) + static_cast<size_t>(c)] = mask_zero;
+            }
+        }
+        ggml_backend_tensor_set(pb.mask_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+    }
+    apply_sched_threads(cc);
+    if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, pb.graph); gs != GGML_STATUS_SUCCESS) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr score_candidates: prefill compute failed (%d)",
+                static_cast<int>(gs));
+        return TRANSCRIBE_ERR_BACKEND;
+    }
+    cc->kv_cache.n    = T_prompt;
+    cc->kv_cache.head = T_prompt;
+
+    std::vector<float> prefill_logits(static_cast<size_t>(vocab));
+    ggml_backend_tensor_get(pb.out, prefill_logits.data(), 0, prefill_logits.size() * sizeof(float));
+
+    // Fast path: every candidate is at most 1 token long; no step graph needed.
+    if (max_cand_tokens == 1) {
+        for (int i = 0; i < n_candidates; ++i) {
+            const auto & ids = cand_ids[static_cast<size_t>(i)];
+            out_log_probs[i] = ids.empty() ? 0.0f : static_cast<float>(token_log_prob(prefill_logits, ids[0]));
+        }
+        return TRANSCRIBE_OK;
+    }
+
+    // Build reusable step graph returning full vocabulary logits.
+    int max_n_kv = 1024;
+    while (max_n_kv < T_prompt + max_cand_tokens) {
+        max_n_kv *= 2;
+    }
+    if (max_n_kv > cc->kv_cache.n_ctx) {
+        max_n_kv = cc->kv_cache.n_ctx;
+    }
+    if (const transcribe_status st = reset_compute_ctx(cc, 8); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    StepBuild sb = build_step_graph(cc->compute_ctx, cm->weights, cm->hparams, cc->kv_cache, max_n_kv,
+                                    cc->decoder_use_flash, /*return_logits=*/true);
+    if (sb.graph == nullptr || sb.logits == nullptr) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    ggml_backend_sched_reset(cc->sched);
+    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, sb.graph, "qwen3_asr")) {
+        return TRANSCRIBE_ERR_OOM;
+    }
+    apply_sched_threads(cc);
+
+    const ggml_fp16_t        mask_zero    = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t        mask_neg_inf = ggml_fp32_to_fp16(-INFINITY);
+    std::vector<ggml_fp16_t> step_mask(static_cast<size_t>(max_n_kv), mask_neg_inf);
+    std::fill(step_mask.begin(), step_mask.begin() + T_prompt, mask_zero);
+
+    auto eval_step = [&](int32_t tok, int pos, std::vector<float> & out_logits) -> transcribe_status {
+        ggml_backend_tensor_set(sb.input_id_in, &tok, 0, sizeof(int32_t));
+        const int32_t pos_val = pos;
+        ggml_backend_tensor_set(sb.position_in, &pos_val, 0, sizeof(int32_t));
+        const int64_t kv_idx_val = pos;
+        ggml_backend_tensor_set(sb.kv_idx_in, &kv_idx_val, 0, sizeof(int64_t));
+        step_mask[static_cast<size_t>(pos)] = mask_zero;
+        ggml_backend_tensor_set(sb.mask_in, step_mask.data(), 0, static_cast<size_t>(max_n_kv) * sizeof(ggml_fp16_t));
+        if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, sb.graph); gs != GGML_STATUS_SUCCESS) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr score_candidates: step compute failed (%d)",
+                    static_cast<int>(gs));
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        ggml_backend_tensor_get(sb.logits, out_logits.data(), 0, out_logits.size() * sizeof(float));
+        cc->kv_cache.n    = pos + 1;
+        cc->kv_cache.head = pos + 1;
+        return TRANSCRIBE_OK;
+    };
+
+    // Longest token prefix shared across all candidates.
+    size_t common_len = cand_ids[0].size();
+    for (int i = 1; i < n_candidates; ++i) {
+        const auto & ids = cand_ids[static_cast<size_t>(i)];
+        common_len       = std::min(common_len, ids.size());
+        for (size_t t = 0; t < common_len; ++t) {
+            if (ids[t] != cand_ids[0][t]) {
+                common_len = t;
+                break;
+            }
+        }
+    }
+
+    // Score and advance KV cache across the shared prefix once.
+    double             common_lp          = 0.0;
+    std::vector<float> post_common_logits = std::move(prefill_logits);
+    int                common_past        = T_prompt;
+    for (size_t t = 0; t < common_len; ++t) {
+        if (is_aborted()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const int32_t tok = cand_ids[0][t];
+        common_lp += token_log_prob(post_common_logits, tok);
+        if (static_cast<int>(t + 1) < max_cand_tokens) {
+            if (const transcribe_status st = eval_step(tok, common_past, post_common_logits); st != TRANSCRIBE_OK) {
+                return st;
+            }
+            common_past += 1;
+        }
+    }
+
+    // Score each candidate's diverging suffix from the shared KV cache prefix.
+    std::vector<float> cur_logits(static_cast<size_t>(vocab));
+    for (int i = 0; i < n_candidates; ++i) {
+        if (is_aborted()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const auto & ids = cand_ids[static_cast<size_t>(i)];
+        double       lp  = common_lp;
+        if (ids.size() > common_len) {
+            cc->kv_cache.n    = common_past;
+            cc->kv_cache.head = common_past;
+            std::fill(step_mask.begin() + common_past, step_mask.end(), mask_neg_inf);
+            cur_logits   = post_common_logits;
+            int cur_past = common_past;
+            for (size_t t = common_len; t < ids.size(); ++t) {
+                const int32_t tok = ids[t];
+                lp += token_log_prob(cur_logits, tok);
+                if (t + 1 < ids.size()) {
+                    if (const transcribe_status st = eval_step(tok, cur_past, cur_logits); st != TRANSCRIBE_OK) {
+                        return st;
+                    }
+                    cur_past += 1;
+                }
+            }
+        }
+        out_log_probs[i] = static_cast<float>(lp);
+    }
+
+    return TRANSCRIBE_OK;
+}
+
 }  // namespace
 
 extern const Arch arch = {
@@ -1877,6 +2244,11 @@ extern const Arch arch = {
     /* .stream_finalize  = */ nullptr,
     /* .stream_reset     = */ nullptr,
     /* .accepts_ext_kind = */ nullptr,
+    /* .run_validate     = */ nullptr,
+    /* .diarize          = */ nullptr,
+    /* .langid           = */ nullptr,
+    /* .vad              = */ nullptr,
+    /* .score_candidates = */ score_candidates,
 };
 
 }  // namespace transcribe::qwen3_asr

@@ -93,6 +93,7 @@ struct StepBuild {
     ggml_tensor * position_in = nullptr;  // [1] i32, value = n_past
     ggml_tensor * kv_idx_in   = nullptr;  // [1] i64, KV write position
     ggml_tensor * mask_in     = nullptr;  // [max_n_kv, 1] f16
+    ggml_tensor * logits      = nullptr;  // [vocab_size] f32 (marked output when return_logits=true)
     ggml_tensor * out         = nullptr;  // [1] i32 — argmax token id
     ggml_cgraph * graph       = nullptr;
 
@@ -112,7 +113,8 @@ StepBuild build_step_graph(ggml_context *                   ctx,
                            const QwenAsrHParams &           hp,
                            transcribe::causal_lm::KvCache & kv_cache,
                            int                              max_n_kv,
-                           bool                             use_flash);
+                           bool                             use_flash,
+                           bool                             return_logits = false);
 
 // ---------- Batched prefill graph (B utterances, T tokens each) ----------
 

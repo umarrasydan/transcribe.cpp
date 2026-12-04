@@ -1684,6 +1684,71 @@ static transcribe_status transcribe_run_batch_impl(struct transcribe_session *  
     return batch_status;
 }
 
+static transcribe_status transcribe_score_candidates_impl(struct transcribe_session *          session,
+                                                          const float *                        pcm,
+                                                          int                                  n_samples,
+                                                          const struct transcribe_run_params * params,
+                                                          const char * const *                 candidates,
+                                                          int                                  n_candidates,
+                                                          float *                              out_log_probs) {
+    if (session == nullptr || pcm == nullptr || n_samples <= 0 || params == nullptr || candidates == nullptr ||
+        n_candidates <= 0 || out_log_probs == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (!pcm_is_finite(pcm, n_samples)) {
+        transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                            "transcribe_score_candidates: audio has non-finite samples (NaN / Inf)");
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < n_candidates; ++i) {
+        if (candidates[i] == nullptr) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+    }
+    if (const auto st = check_input_struct_size(params->struct_size, k_min_run_params_size); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    struct transcribe_run_params params_view;
+    normalize_run_params(params, &params_view);
+    if (session->stream_state == TRANSCRIBE_STREAM_ACTIVE) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (params_view.language == nullptr || params_view.language[0] == '\0') {
+        transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "transcribe_score_candidates: language is required");
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (params_view.task != TRANSCRIBE_TASK_TRANSCRIBE) {
+        return TRANSCRIBE_ERR_UNSUPPORTED_TASK;
+    }
+    if (transcribe::prompting::has_text(params_view.prefix)) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (params_view.family != nullptr && session->model != nullptr && session->model->arch != nullptr) {
+        if (params_view.family->size < sizeof(struct transcribe_ext)) {
+            return TRANSCRIBE_ERR_BAD_STRUCT_SIZE;
+        }
+        if (!transcribe_model_accepts_ext_kind(session->model, TRANSCRIBE_EXT_SLOT_RUN, params_view.family->kind)) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+    }
+    if (session->model == nullptr || session->model->arch == nullptr ||
+        session->model->arch->score_candidates == nullptr) {
+        return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
+    }
+    if (const transcribe_status st = validate_run_params_common(session, &params_view); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (const transcribe_status st = prepare_prompting(session->model, &params_view); st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    transcribe::ScratchReleaseGuard scratch_release;
+    scratch_release.session = session;
+    scratch_release.armed   = true;
+    return session->model->arch->score_candidates(session, pcm, n_samples, &params_view, candidates, n_candidates,
+                                                  out_log_probs);
+}
+
 // Model introspection
 //
 // These accessors read directly from the base struct; per-family load()
@@ -2362,6 +2427,19 @@ extern "C" transcribe_status transcribe_run_batch(struct transcribe_session *   
                                                   const struct transcribe_run_params * params) {
     return api_guard_status("transcribe_run_batch",
                             [&] { return transcribe_run_batch_impl(session, pcm, n_samples, n, params); });
+}
+
+extern "C" transcribe_status transcribe_score_candidates(struct transcribe_session *          session,
+                                                         const float *                        pcm,
+                                                         int                                  n_samples,
+                                                         const struct transcribe_run_params * params,
+                                                         const char * const *                 candidates,
+                                                         int                                  n_candidates,
+                                                         float *                              out_log_probs) {
+    return api_guard_status("transcribe_score_candidates", [&] {
+        return transcribe_score_candidates_impl(session, pcm, n_samples, params, candidates, n_candidates,
+                                                out_log_probs);
+    });
 }
 
 extern "C" transcribe_status transcribe_stream_begin(struct transcribe_session *             session,

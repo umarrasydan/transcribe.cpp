@@ -137,6 +137,16 @@ struct Arch {
     const DiarizeOps * diarize;
     const LangidOps *  langid;
     const VadOps *     vad;
+
+    // Optional teacher-forced candidate log-probability scoring hook.
+    // Returns TRANSCRIBE_ERR_NOT_IMPLEMENTED when nullptr.
+    transcribe_status (*score_candidates)(struct transcribe_session *   ctx,
+                                          const float *                 pcm,
+                                          int                           n_samples,
+                                          const transcribe_run_params * params,
+                                          const char * const *          candidates,
+                                          int                           n_candidates,
+                                          float *                       out_log_probs);
 };
 
 // Look up an architecture by name. Returns nullptr if no registered
