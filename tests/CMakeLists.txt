@@ -1217,6 +1217,15 @@ if(TRANSCRIBE_UV)
     add_test(NAME transcribe_qwen3_asr_smoke COMMAND transcribe_qwen3_asr_smoke)
     set_tests_properties(transcribe_qwen3_asr_smoke PROPERTIES
         SKIP_RETURN_CODE 77)
+
+    add_executable(transcribe_qwen3_asr_score_candidates_unit
+        qwen3_asr_score_candidates_unit.cpp)
+    target_link_libraries(transcribe_qwen3_asr_score_candidates_unit PRIVATE transcribe)
+    target_compile_definitions(transcribe_qwen3_asr_score_candidates_unit PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+    transcribe_apply_warnings(transcribe_qwen3_asr_score_candidates_unit)
+    add_dependencies(transcribe_qwen3_asr_score_candidates_unit fixtures)
+    add_test(NAME transcribe_qwen3_asr_score_candidates_unit COMMAND transcribe_qwen3_asr_score_candidates_unit)
 endif()
 
 # -----------------------------------------------------------------------------
