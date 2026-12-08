@@ -160,6 +160,30 @@ impl Diarize {
     }
 }
 
+/// Verbatim / clean transcript style toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TranscriptStyle {
+    /// The family's shipped default.
+    #[default]
+    Default,
+    /// Keep disfluencies (fillers, repetitions, false starts).
+    Verbatim,
+    /// Remove disfluencies.
+    Clean,
+}
+
+impl TranscriptStyle {
+    pub(crate) fn to_raw(self) -> sys::transcribe_transcript_style {
+        use sys::transcribe_transcript_style as S;
+        match self {
+            TranscriptStyle::Default => S::TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT,
+            TranscriptStyle::Verbatim => S::TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM,
+            TranscriptStyle::Clean => S::TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN,
+        }
+    }
+}
+
 impl Itn {
     pub(crate) fn to_raw(self) -> sys::transcribe_itn_mode {
         use sys::transcribe_itn_mode as I;
@@ -234,6 +258,8 @@ pub enum Feature {
     Instruct,
     /// Honors `RunOptions::prefix` as forced decoder text.
     TranscriptPrefix,
+    /// Honors `RunOptions::transcript_style` (`Verbatim` / `Clean`).
+    TranscriptStyle,
 }
 
 impl Feature {
@@ -251,6 +277,7 @@ impl Feature {
             Feature::ContextPrompt => F::TRANSCRIBE_FEATURE_CONTEXT_PROMPT,
             Feature::Instruct => F::TRANSCRIBE_FEATURE_INSTRUCT,
             Feature::TranscriptPrefix => F::TRANSCRIBE_FEATURE_TRANSCRIPT_PREFIX,
+            Feature::TranscriptStyle => F::TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE,
         }
     }
 }

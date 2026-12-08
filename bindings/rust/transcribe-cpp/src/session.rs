@@ -23,7 +23,7 @@ use crate::result::{
     owned_opt_str, owned_str, Segment, SpeakerSegment, Timings, Token, Transcript, Word,
 };
 use crate::streaming::{build_stream_params, StreamOptions, StreamText, StreamUpdate};
-use crate::types::{Diarize, Itn, Pnc, StreamState, Task, TimestampKind};
+use crate::types::{Diarize, Itn, Pnc, StreamState, Task, TimestampKind, TranscriptStyle};
 
 /// Per-run parameters.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +59,8 @@ pub struct RunOptions {
     /// an error elsewhere, and in batch and streaming runs). `text` holds only
     /// the continuation; `raw_text` leads with the prefix.
     pub prefix: Option<String>,
+    /// Verbatim or clean transcript style (`Feature::TranscriptStyle`).
+    pub transcript_style: TranscriptStyle,
 }
 
 impl Default for RunOptions {
@@ -77,6 +79,7 @@ impl Default for RunOptions {
             vocabulary: Vec::new(),
             prompt: None,
             prefix: None,
+            transcript_style: TranscriptStyle::Default,
         }
     }
 }
@@ -445,6 +448,7 @@ fn build_run_params(o: &RunOptions) -> Result<RunParamsBundle> {
     params.pnc = o.pnc.to_raw();
     params.itn = o.itn.to_raw();
     params.diarize = o.diarize.to_raw();
+    params.transcript_style = o.transcript_style.to_raw();
     params.keep_special_tags = o.keep_special_tags;
     params.spec_k_drafts = o.spec_k_drafts;
 

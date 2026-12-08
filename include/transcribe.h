@@ -614,6 +614,12 @@ enum transcribe_diarize_mode {
     TRANSCRIBE_DIARIZE_MODE_ON      = 2,
 };
 
+enum transcribe_transcript_style {
+    TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT  = 0,
+    TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM = 1,
+    TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN    = 2,
+};
+
 /* ----------------------------------------------------------------------- */
 /* Handles                                                                 */
 /* ----------------------------------------------------------------------- */
@@ -1240,6 +1246,8 @@ struct transcribe_run_params {
     int32_t              n_vocabulary;
     const char *         prompt;
     const char *         prefix;
+
+    enum transcribe_transcript_style transcript_style;
 };
 
 TRANSCRIBE_API void transcribe_run_params_init(struct transcribe_run_params * params);
@@ -1510,6 +1518,7 @@ typedef enum {
     TRANSCRIBE_FEATURE_CONTEXT_PROMPT       = 8,
     TRANSCRIBE_FEATURE_INSTRUCT             = 9,
     TRANSCRIBE_FEATURE_TRANSCRIPT_PREFIX    = 10,
+    TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE     = 11,
 } transcribe_feature;
 
 TRANSCRIBE_API bool transcribe_model_supports(const struct transcribe_model * model, transcribe_feature feature);

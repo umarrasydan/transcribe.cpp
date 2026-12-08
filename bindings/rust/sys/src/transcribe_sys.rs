@@ -174,6 +174,17 @@ impl transcribe_diarize_mode {
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct transcribe_diarize_mode(pub ::std::os::raw::c_uint);
+impl transcribe_transcript_style {
+    pub const TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT: transcribe_transcript_style =
+        transcribe_transcript_style(0);
+    pub const TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM: transcribe_transcript_style =
+        transcribe_transcript_style(1);
+    pub const TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN: transcribe_transcript_style =
+        transcribe_transcript_style(2);
+}
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct transcribe_transcript_style(pub ::std::os::raw::c_uint);
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct transcribe_model {
@@ -413,10 +424,11 @@ pub struct transcribe_run_params {
     pub n_vocabulary: i32,
     pub prompt: *const ::std::os::raw::c_char,
     pub prefix: *const ::std::os::raw::c_char,
+    pub transcript_style: transcribe_transcript_style,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of transcribe_run_params"][::std::mem::size_of::<transcribe_run_params>() - 104usize];
+    ["Size of transcribe_run_params"][::std::mem::size_of::<transcribe_run_params>() - 112usize];
     ["Alignment of transcribe_run_params"]
         [::std::mem::align_of::<transcribe_run_params>() - 8usize];
     ["Offset of field: transcribe_run_params::struct_size"]
@@ -449,6 +461,8 @@ const _: () = {
         [::std::mem::offset_of!(transcribe_run_params, prompt) - 88usize];
     ["Offset of field: transcribe_run_params::prefix"]
         [::std::mem::offset_of!(transcribe_run_params, prefix) - 96usize];
+    ["Offset of field: transcribe_run_params::transcript_style"]
+        [::std::mem::offset_of!(transcribe_run_params, transcript_style) - 104usize];
 };
 unsafe extern "C" {
     pub fn transcribe_run_params_init(params: *mut transcribe_run_params);
@@ -532,6 +546,7 @@ impl transcribe_feature {
     pub const TRANSCRIBE_FEATURE_CONTEXT_PROMPT: transcribe_feature = transcribe_feature(8);
     pub const TRANSCRIBE_FEATURE_INSTRUCT: transcribe_feature = transcribe_feature(9);
     pub const TRANSCRIBE_FEATURE_TRANSCRIPT_PREFIX: transcribe_feature = transcribe_feature(10);
+    pub const TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE: transcribe_feature = transcribe_feature(11);
 }
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
